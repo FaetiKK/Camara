@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Cámara</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #d8d8d8;
+    font: 16px/1.4 -apple-system, system-ui, sans-serif; }
+  #setup { max-width: 420px; margin: 0 auto; padding: 32px 24px; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0 0 20px; }
+  label { display: block; font-size: 14px; color: #9a9a9a; }
+  input, button { font: inherit; width: 100%; box-sizing: border-box; padding: 12px;
+    margin: 6px 0 18px; border-radius: 10px; border: 1px solid #3a3a3a; background: #141414; color: #fff; }
+  button { background: #2f9e6b; border: 0; font-weight: 600; }
+  #run { display: none; position: fixed; inset: 0; }
+  #pv { width: 100%; height: 100%; object-fit: cover; }
+  #dim { position: fixed; inset: 0; background: #000; display: none;
+    align-items: flex-end; justify-content: center;
+    padding: env(safe-area-inset-top) 0 calc(env(safe-area-inset-bottom) + 16px); }
+  #st { font-size: 13px; color: #4a4a4a; }
+  #bar { position: fixed; left: 0; right: 0; top: env(safe-area-inset-top);
+    padding: 8px 12px; background: rgba(0,0,0,.55); font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="setup">
+  <h1>Configurar cámara</h1>
+  <label for="k">Clave (la misma en todas las cámaras y en el visor)</label>
+  <input id="k" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <label for="n">Nombre de esta cámara</label>
+  <input id="n" placeholder="Salón">
+  <button id="go">Empezar a emitir</button>
+</div>
+
+<div id="run">
+  <video id="pv" autoplay muted playsinline></video>
+  <div id="bar">Iniciando…</div>
+  <div id="dim"><span id="st"></span></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+let K = '', N = '', stream = null, peer = null, call = null, callAt = 0, msg = 'Iniciando…', wl = null;
+
+function loadCfg() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  let k = h.get('k'), n = h.get('n');
+  try { k = k || localStorage.getItem('cc_k'); n = n || localStorage.getItem('cc_n'); } catch (e) {}
+  return { k: k || '', n: n || '' };
+}
+function clean(s) { return s.replace(/[^A-Za-z0-9]/g, ''); }
+
+const cfg = loadCfg();
+$('#k').value = cfg.k;
+$('#n').value = cfg.n;
+if (cfg.k && cfg.n) start(cfg.k, cfg.n);
+$('#go').onclick = () => {
+  const k = clean($('#k').value), n = $('#n').value.trim();
+  if (!k || !n) { $('#go').textContent = 'Rellena clave y nombre'; return; }
+  start(k, n);
+};
+
+function start(k, n) {
+  K = clean(k); N = n;
+  try { localStorage.setItem('cc_k', K); localStorage.setItem('cc_n', N); } catch (e) {}
+  history.replaceState(null, '', '#k=' + K + '&n=' + encodeURIComponent(N));
+  $('#setup').style.display = 'none';
+  $('#run').style.display = 'block';
+  wake();
+  tick();
+  setInterval(tick, 5000);
+  setInterval(paintStatus, 1000);
+  showPreview();
+  $('#dim').onclick = showPreview;
+}
+
+// Vista previa 20 s para colocar el móvil; después pantalla negra para ahorrar calor.
+let dimTimer = null;
+function showPreview() {
+  $('#dim').style.display = 'none';
+  clearTimeout(dimTimer);
+  dimTimer = setTimeout(() => { $('#dim').style.display = 'flex'; }, 20000);
+}
+
+async function wake() {
+  try { wl = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') wake();
+});
+
+async function getStream() {
+  if (stream && stream.getVideoTracks().length &&
+      stream.getVideoTracks().every(t => t.readyState === 'live')) return stream;
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 },
+             frameRate: { ideal: 15, max: 20 } },
+    audio: false
+  });
+  $('#pv').srcObject = stream;
+  return stream;
+}
+
+function initPeer() {
+  peer = new Peer();
+  peer.on('open', () => { msg = 'Conectado. Buscando el visor…'; });
+  peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) {} });
+  peer.on('close', () => { peer = null; });
+  peer.on('error', e => {
+    if (e.type === 'peer-unavailable') { msg = 'Esperando a que abras el visor…'; call = null; }
+    else { msg = 'Error de red: ' + e.type; }
+  });
+}
+
+function limitBitrate() {
+  try {
+    call.peerConnection.getSenders().forEach(s => {
+      const p = s.getParameters();
+      if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+      p.encodings[0].maxBitrate = 1200000;
+      s.setParameters(p);
+    });
+  } catch (e) {}
+}
+
+async function tick() {
+  try {
+    if (!peer || peer.destroyed) { initPeer(); return; }
+    if (peer.disconnected) { peer.reconnect(); return; }
+    if (!peer.open) return;
+    if (call && call.open) return;
+    if (call && Date.now() - callAt < 12000) return;   // llamada en curso
+    if (call) { try { call.close(); } catch (e) {} call = null; }
+    const s = await getStream();
+    callAt = Date.now();
+    call = peer.call('cc-' + K + '-visor', s, { metadata: { name: N } });
+    call.on('close', () => { call = null; msg = 'Visor desconectado. Reintentando…'; });
+    call.on('error', () => { call = null; });
+    setTimeout(limitBitrate, 3000);
+  } catch (e) {
+    msg = 'Cámara: ' + (e.name || 'error') + ' (revisa el permiso de cámara en Safari)';
+  }
+}
+
+function paintStatus() {
+  const live = call && call.open;
+  const t = live ? '● Emitiendo como «' + N + '»' : msg;
+  $('#bar').textContent = t;
+  $('#st').textContent = live ? '● ' + N : t;
+}
+</script>
+</body>
+</html>

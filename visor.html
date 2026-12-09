@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Visor de cámaras</title>
+<style>
+  html, body { margin: 0; min-height: 100%; background: #0c0c0c; color: #d8d8d8;
+    font: 16px/1.4 -apple-system, system-ui, sans-serif; }
+  body { padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  #setup { max-width: 420px; margin: 0 auto; padding: 32px 24px; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0 0 20px; }
+  label { display: block; font-size: 14px; color: #9a9a9a; }
+  input, button { font: inherit; width: 100%; box-sizing: border-box; padding: 12px;
+    margin: 6px 0 18px; border-radius: 10px; border: 1px solid #3a3a3a; background: #161616; color: #fff; }
+  button { background: #2f9e6b; border: 0; font-weight: 600; }
+  #grid { display: grid; gap: 6px; padding: 6px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  .tile { position: relative; background: #000; border-radius: 8px; overflow: hidden; aspect-ratio: 16/9; }
+  .tile video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  .tile .name { position: absolute; left: 10px; top: 8px; font-size: 14px; font-weight: 600;
+    text-shadow: 0 1px 3px #000; }
+  .tile .badge { position: absolute; right: 10px; top: 8px; font-size: 13px; padding: 2px 8px;
+    border-radius: 999px; background: rgba(0,0,0,.6); }
+  .tile.on .badge { color: #5fd49a; }
+  .tile.off .badge { color: #ff7a7a; }
+  .tile.off video { opacity: .35; }
+  .tile.big { position: fixed; inset: 0; z-index: 5; border-radius: 0; aspect-ratio: auto; }
+  #info { padding: 10px 14px 24px; font-size: 13px; color: #7a7a7a; word-break: break-all; }
+  #empty { padding: 28px 18px; color: #9a9a9a; }
+</style>
+</head>
+<body>
+<div id="setup" style="display:none">
+  <h1>Configurar visor</h1>
+  <label for="k">Clave (cópiala igual en cada cámara)</label>
+  <input id="k" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <button id="go">Abrir visor</button>
+</div>
+
+<div id="main" style="display:none">
+  <div id="grid"></div>
+  <div id="empty">Esperando cámaras. Abre la página de cámara en cada iPhone viejo.</div>
+  <div id="info"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const tiles = {};
+let K = '', peer = null;
+
+function clean(s) { return s.replace(/[^A-Za-z0-9]/g, ''); }
+function randKey() {
+  const a = new Uint8Array(9); crypto.getRandomValues(a);
+  return Array.from(a, b => b.toString(36).padStart(2, '0')).join('').slice(0, 12);
+}
+function loadKey() {
+  let k = new URLSearchParams(location.hash.slice(1)).get('k');
+  try { k = k || localStorage.getItem('cc_k'); } catch (e) {}
+  return k || '';
+}
+
+const saved = loadKey();
+if (saved) start(saved);
+else {
+  $('#setup').style.display = 'block';
+  $('#k').value = randKey();
+  $('#go').onclick = () => { const k = clean($('#k').value); if (k) start(k); };
+}
+
+function start(k) {
+  K = clean(k);
+  try { localStorage.setItem('cc_k', K); } catch (e) {}
+  history.replaceState(null, '', '#k=' + K);
+  $('#setup').style.display = 'none';
+  $('#main').style.display = 'block';
+  const base = location.href.split('#')[0].replace(/visor(\.html)?$/, 'camara$1');
+  $('#info').textContent = 'Para cada cámara abre: ' + base + '#k=' + K + '&n=NombreDeLaCámara';
+  initPeer();
+  setInterval(watch, 3000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') Object.values(tiles).forEach(t => t.v.play().catch(() => {}));
+  });
+}
+
+function initPeer() {
+  peer = new Peer('cc-' + K + '-visor');
+  peer.on('call', call => {
+    const name = (call.metadata && call.metadata.name) || 'Cámara';
+    call.answer();
+    call.on('stream', s => {
+      const t = getTile(name);
+      t.v.srcObject = s;
+      t.v.play().catch(() => {});
+      t.call = call; t.ct = -1; t.ctAt = Date.now();
+      setOn(t, true);
+    });
+    call.on('close', () => { const t = tiles[name]; if (t && t.call === call) setOn(t, false); });
+    call.on('error', () => {});
+  });
+  peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) {} });
+  peer.on('error', e => {
+    if (e.type === 'unavailable-id') {
+      // La sesión anterior sigue registrada unos segundos: reintentar.
+      try { peer.destroy(); } catch (x) {}
+      setTimeout(initPeer, 5000);
+    }
+  });
+}
+
+function getTile(name) {
+  if (tiles[name]) return tiles[name];
+  const el = document.createElement('div');
+  el.className = 'tile off';
+  const v = document.createElement('video');
+  v.autoplay = true; v.muted = true; v.playsInline = true;
+  v.setAttribute('playsinline', ''); v.setAttribute('muted', '');
+  const nm = document.createElement('div'); nm.className = 'name'; nm.textContent = name;
+  const bd = document.createElement('div'); bd.className = 'badge'; bd.textContent = 'Sin señal';
+  el.append(v, nm, bd);
+  el.onclick = () => el.classList.toggle('big');
+  $('#grid').append(el);
+  $('#empty').style.display = 'none';
+  return (tiles[name] = { el, v, bd, call: null, on: false, ct: -1, ctAt: Date.now() });
+}
+
+function setOn(t, on) {
+  t.on = on;
+  t.el.classList.toggle('on', on);
+  t.el.classList.toggle('off', !on);
+  t.bd.textContent = on ? 'En directo' : 'Sin señal';
+}
+
+// Si la imagen no avanza durante 8 s, se marca como sin señal.
+function watch() {
+  Object.values(tiles).forEach(t => {
+    const ct = t.v.currentTime;
+    if (ct !== t.ct) { t.ct = ct; t.ctAt = Date.now(); if (t.call && t.call.open) setOn(t, true); }
+    else if (t.on && Date.now() - t.ctAt > 8000) setOn(t, false);
+  });
+}
+</script>
+</body>
+</html>
